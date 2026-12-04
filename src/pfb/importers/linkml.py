@@ -8,13 +8,14 @@ import logging
 import os
 import csv
 import tempfile
+from collections import Counter
 
 import click
 from dictionaryutils import DataDictionary, dictionary
 
 from ..base import avro_record
 from ..cli import from_command
-from .gen3_definitions import GEN3_DEFINITIONS
+from .gen3_definitions import GEN3_DEFINITIONS, GEN3_TERMS
 from .linkml_utils import iter_link_members, linkml2gen3_dict, to_snake_case
 from .tsv import convert_types, get_type_from_schema
 
@@ -34,8 +35,16 @@ logger = logging.getLogger(__name__)
 )
 @click.option("--program", required=True, help="Name of the program.")
 @click.option("--project", required=True, help="Name of the project.")
+@click.option(
+    "--on-invalid",
+    type=click.Choice(["error", "null"]),
+    default="error",
+    show_default=True,
+    help="A value the schema doesn't allow: stop with the node, field and record "
+    "number, or write null instead and print a summary at the end.",
+)
 @click.pass_context
-def from_linkml(ctx, path, schema, program, project):
+def from_linkml(ctx, path, schema, program, project, on_invalid):
     """Convert LinkML schema and data files into a PFB file.
 
     Accepts a LinkML schema (YAML file) and a directory containing JSON or TSV data files.
@@ -59,7 +68,9 @@ def from_linkml(ctx, path, schema, program, project):
 
             # Create a temporary Gen3 DataDictionary-like structure
             click.secho("Loading schema...", fg="cyan", err=True)
-            _write_from_linkml(writer, gen3_dict_data, path, program, project)
+            _write_from_linkml(
+                writer, gen3_dict_data, path, program, project, on_invalid
+            )
     except Exception:
         click.secho("Failed!", fg="red", bold=True, err=True)
         raise
@@ -95,7 +106,9 @@ def _build_data_dictionary(gen3_dict_data):
     :func:`linkml2gen3_dict` are serialised to a temporary JSON file in the same
     ``{"<node>.yaml": {...}}`` shape that ``pfb from dict`` consumes.
     :data:`GEN3_DEFINITIONS` is included under the ``_definitions.yaml`` key so
-    the ``$ref``s emitted by :func:`linkml2gen3_dict` resolve.
+    the ``$ref``s emitted by :func:`linkml2gen3_dict` resolve, and
+    :data:`GEN3_TERMS` under ``_terms.yaml`` for the definitions' own ``term``
+    ``$ref``s.
 
     Args:
         gen3_dict_data: Dict of Gen3 schema nodes keyed by snake_case node id
@@ -105,6 +118,7 @@ def _build_data_dictionary(gen3_dict_data):
     """
     payload = {
         "_definitions.yaml": GEN3_DEFINITIONS,
+        "_terms.yaml": GEN3_TERMS,
         "_settings.yaml": {},
     }
     for node_id, node in gen3_dict_data.items():
@@ -124,7 +138,9 @@ def _build_data_dictionary(gen3_dict_data):
     return d
 
 
-def _write_from_linkml(writer, gen3_dict_data, data_path, program, project):
+def _write_from_linkml(
+    writer, gen3_dict_data, data_path, program, project, on_invalid="error"
+):
     """Write PFB from LinkML schema and data.
 
     The AVRO schema and metadata are produced by the very same
@@ -138,6 +154,7 @@ def _write_from_linkml(writer, gen3_dict_data, data_path, program, project):
         data_path: Path to data directory
         program: Program name
         project: Project name
+        on_invalid: ``"error"`` or ``"null"``; see :class:`_RecordChecker`
     """
     # Imported lazily: gen3dict imports ..cli, which loads this module as a
     # plugin entry point, so a module-level import would be circular.
@@ -163,23 +180,147 @@ def _write_from_linkml(writer, gen3_dict_data, data_path, program, project):
     json_files = glob.glob(os.path.join(data_path, "*.json"))
     tsv_files = glob.glob(os.path.join(data_path, "*.tsv"))
 
+    checker = _RecordChecker(writer.schema, on_invalid, id_fields)
     if json_files:
         click.secho("Loading JSON data...", fg="cyan", err=True)
         writer.write(
-            _from_linkml_json(
-                metadata, data_path, program, project, id_fields, poly_slots
+            checker.check(
+                _from_linkml_json(
+                    metadata, data_path, program, project, id_fields, poly_slots
+                )
             )
         )
     elif tsv_files:
         click.secho("Loading TSV data...", fg="cyan", err=True)
         writer.write(
-            _from_linkml_tsv(
-                metadata, writer.schema, data_path, program, project, id_fields
+            checker.check(
+                _from_linkml_tsv(
+                    metadata, writer.schema, data_path, program, project, id_fields
+                )
             )
         )
     else:
         click.secho("No JSON or TSV data files found.", fg="yellow", err=True)
         writer.write()
+    for line in checker.summary():
+        click.secho(line, fg="yellow", err=True)
+
+
+# Python types that satisfy each AVRO primitive (bool is excluded separately,
+# since it is a subclass of int).
+_PY_TYPES = {
+    "string": str,
+    "long": int,
+    "int": int,
+    "double": (int, float),
+    "float": (int, float),
+    "boolean": bool,
+}
+
+
+def _enum_symbols(avro_type):
+    """Return ``(allowed symbols, is_array)`` for an enum or array-of-enum field.
+
+    Symbols are compared unencoded: ``PFBWriter`` applies Gen3's enum encoding
+    to both the schema and the values only when writing.
+    """
+    for t in avro_type if isinstance(avro_type, list) else [avro_type]:
+        if isinstance(t, dict) and t.get("type") == "enum":
+            return set(t["symbols"]), False
+        items = t.get("items") if isinstance(t, dict) else None
+        if isinstance(items, dict) and items.get("type") == "enum":
+            return set(items["symbols"]), True
+    return None
+
+
+def _primitive(avro_type):
+    """Return the first non-null primitive type name of a field, or None."""
+    for t in avro_type if isinstance(avro_type, list) else [avro_type]:
+        if isinstance(t, str) and t != "null":
+            return t
+    return None
+
+
+class _RecordChecker:
+    """Check values against the PFB schema before the AVRO writer sees them.
+
+    The writer aborts the whole build at the first value its schema rejects,
+    without naming the record, and silently drops keys that are not fields.
+    With ``on_invalid="error"`` the first rejected value stops the build with
+    the node, field and record number -- never the value, which may be
+    controlled data; with ``"null"`` the value is replaced by null and counted.
+    Keys that are not fields of their node are always dropped and counted.
+    """
+
+    def __init__(self, schema, on_invalid="error", id_fields=None):
+        self.on_invalid = on_invalid
+        self.problems = Counter()
+        self.fields = {
+            node["name"]: {field["name"]: field["type"] for field in node["fields"]}
+            for node in schema
+        }
+        # Identity keys become the record's PFB id rather than fields.
+        self.identity = {"id", *(id_fields or {}).values()}
+
+    def _problem(self, value, avro_type):
+        enum = _enum_symbols(avro_type)
+        if enum is not None:
+            symbols, is_array = enum
+            if is_array and not isinstance(value, list):
+                return "not a list"
+            values = value if is_array else [value]
+            if all(v in symbols for v in values):
+                return None
+            return "value not in enum"
+        prim = _primitive(avro_type)
+        expected = _PY_TYPES.get(prim)
+        if expected is None:
+            return None  # arrays of primitives and the like: left to the writer
+        if isinstance(value, bool) and prim != "boolean":
+            return "not a {}".format(prim)
+        return None if isinstance(value, expected) else "not a {}".format(prim)
+
+    def check(self, records):
+        """Yield *records* with every value the schema rejects handled."""
+        seen = Counter()
+        for record in records:
+            node, obj = record["name"], record["object"]
+            seen[node] += 1
+            fields = self.fields.get(node, {})
+            for key in list(obj):
+                if key not in fields:
+                    if key not in self.identity:
+                        self.problems[
+                            (node, key, "not a field of this node, dropped")
+                        ] += 1
+                    del obj[key]
+                    continue
+                if obj[key] is None:
+                    continue
+                problem = self._problem(obj[key], fields[key])
+                if problem is None:
+                    continue
+                self.problems[(node, key, problem)] += 1
+                if self.on_invalid == "error":
+                    raise click.ClickException(
+                        "{}.{}: {} (record {} of {}). Use --on-invalid null to "
+                        "write null instead and get a summary.".format(
+                            node, key, problem, seen[node], node
+                        )
+                    )
+                obj[key] = None
+            yield record
+
+    def summary(self):
+        """Report lines for every value not written: counts only, no values."""
+        if not self.problems:
+            return []
+        lines = ["Values not written (node.field: problem x count):"]
+        lines += [
+            "  {}.{}: {} x{}".format(node, field, problem, count)
+            for (node, field, problem), count in sorted(self.problems.items())
+        ]
+        return lines
 
 
 def _polymorphic_slots(gen3_dict_data):
@@ -566,27 +707,62 @@ def _from_linkml_tsv(metadata, schema, path, program, project, id_fields=None):
         field_types = {
             name: get_type_from_schema(schema, node_name, name) for name in valid_fields
         }
+        # `id` is the PFB record id, not an AVRO field, so the field filter
+        # below would drop it; read identity columns from the raw row first.
+        id_names = {
+            name for name in ((id_fields or {}).get(node_name), *_ID_FALLBACKS) if name
+        }
 
         with open(data_file) as handle:
-            for tsv_record in csv.DictReader(handle, delimiter="\t"):
+            reader = csv.DictReader(handle, delimiter="\t")
+            ignored = [
+                col
+                for col in reader.fieldnames or []
+                if _normalize_column(col, valid_fields) is None
+                and _normalize_column(col, id_names) is None
+            ]
+            if ignored:
+                click.secho(
+                    "  ignored columns (not fields of {}): {}".format(
+                        node_name, ", ".join(ignored)
+                    ),
+                    fg="yellow",
+                    err=True,
+                )
+            for tsv_record in reader:
                 record = {}
+                identity = {}
                 for col_name, col_value in tsv_record.items():
+                    id_name = _normalize_column(col_name, id_names)
+                    if id_name in id_names and col_value not in (None, ""):
+                        identity[id_name] = col_value
                     name = _normalize_column(col_name, valid_fields)
                     if name is None:
                         continue
-                    record[name] = (
-                        col_value
-                        if "." in name
-                        else convert_types(col_value, field_types.get(name))
-                    )
+                    try:
+                        record[name] = (
+                            col_value
+                            if "." in name
+                            else convert_types(col_value, field_types.get(name))
+                        )
+                    except ValueError:
+                        # e.g. text in a number column: kept as text so
+                        # _RecordChecker reports it instead of Python crashing.
+                        record[name] = col_value
 
                 yield _convert_tsv_record(
-                    node_name, record, program, project, link_dests, id_fields
+                    node_name,
+                    record,
+                    program,
+                    project,
+                    link_dests,
+                    id_fields,
+                    node_id=_entity_id(identity, node_name, id_fields),
                 )
 
 
 def _convert_tsv_record(
-    node_name, tsv_record, program, project, link_dests, id_fields=None
+    node_name, tsv_record, program, project, link_dests, id_fields=None, node_id=None
 ):
     """Convert a TSV record to an AVRO record.
 
@@ -604,12 +780,15 @@ def _convert_tsv_record(
         project: Project name
         link_dests: Dict mapping node names to link destinations
         id_fields: Optional map of node name -> identifier slot name
+        node_id: The record's PFB id, when the caller already read it from
+            columns that *tsv_record* no longer holds (``id`` is not a field)
 
     Returns:
         AVRO record
     """
     relations = []
-    node_id = _entity_id(tsv_record, node_name, id_fields)
+    if node_id is None:
+        node_id = _entity_id(tsv_record, node_name, id_fields)
     node_links = link_dests.get(node_name) or {}
 
     # A link may arrive as several columns -- `pfb to tsv` writes both

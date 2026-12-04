@@ -1492,3 +1492,186 @@ def test_datagen_values_match_their_declared_types(datagen, tmp_path):
     # Multivalued enum -> list drawn from the permissible values.
     assert isinstance(row["colours"], list) and row["colours"]
     assert set(row["colours"]) <= {"red", "green"}
+
+
+# Value checking, TSV ids and TSV export (feat/link-ml-bdc-fixes)
+
+_CHECKER_SCHEMA = """
+id: http://example.org/checker
+name: checker
+prefixes:
+  linkml: https://w3id.org/linkml/
+imports:
+  - linkml:types
+default_range: string
+classes:
+  Study:
+    attributes:
+      id:
+        identifier: true
+      tag: {}
+  Person:
+    attributes:
+      id:
+        identifier: true
+      status:
+        range: StatusEnum
+      age:
+        range: integer
+      studies:
+        range: Study
+        multivalued: true
+enums:
+  StatusEnum:
+    permissible_values:
+      ALIVE: {}
+      DEAD: {}
+"""
+
+
+def _checker_dataset(tmp_path, files):
+    """Write the checker schema and *files* ({name: text}) into tmp_path."""
+    schema = tmp_path / "schema.yaml"
+    schema.write_text(_CHECKER_SCHEMA)
+    data = tmp_path / "data"
+    data.mkdir()
+    for name, text in files.items():
+        (data / name).write_text(text)
+    return str(schema), str(data)
+
+
+def _from_linkml(invoke, schema, data, out, *extra):
+    return invoke(
+        "from",
+        "-o",
+        out,
+        "linkml",
+        "-s",
+        schema,
+        "--program",
+        "DEV",
+        "--project",
+        "test",
+        *extra,
+        data,
+    )
+
+
+def _records(path):
+    with open(path, "rb") as f:
+        return [r for r in reader(f) if r["name"] != "Metadata"]
+
+
+def test_tsv_input_keeps_record_ids(invoke, tmp_path):
+    """`id` is the PFB record id, not an AVRO field, but must not be lost."""
+    schema, data = _checker_dataset(
+        tmp_path, {"Person.tsv": "id\tstatus\tage\np1\tALIVE\t40\np2\tDEAD\t41\n"}
+    )
+    out = str(tmp_path / "out.avro")
+    result = _from_linkml(invoke, schema, data, out)
+    assert result.exit_code == 0, result.output
+    assert sorted(r["id"] for r in _records(out)) == ["p1", "p2"]
+
+
+def test_invalid_value_stops_without_printing_it(invoke, tmp_path):
+    """The default names node, field and record -- never the value itself."""
+    schema, data = _checker_dataset(
+        tmp_path, {"Person.tsv": "id\tstatus\np1\tALIVE\np2\tSECRET_VALUE\n"}
+    )
+    result = _from_linkml(invoke, schema, data, str(tmp_path / "out.avro"))
+    assert result.exit_code != 0
+    assert "person.status: value not in enum (record 2 of person)" in result.output
+    assert "SECRET_VALUE" not in result.output
+
+
+def test_on_invalid_null_writes_null_and_summarises(invoke, tmp_path):
+    """Bad enum and type values become null; unknown keys are dropped; counted."""
+    schema, data = _checker_dataset(
+        tmp_path,
+        {
+            "person.json": json.dumps(
+                [
+                    {"id": "p1", "status": "ALIVE", "age": 40},
+                    {"id": "p2", "status": "SECRET_VALUE", "Status": "x"},
+                    {"id": "p3", "age": "SECRET_AGE"},
+                ]
+            )
+        },
+    )
+    out = str(tmp_path / "out.avro")
+    result = _from_linkml(invoke, schema, data, out, "--on-invalid", "null")
+    assert result.exit_code == 0, result.output
+    people = {r["id"]: r["object"] for r in _records(out)}
+    assert people["p1"]["status"] == "ALIVE" and people["p1"]["age"] == 40
+    assert people["p2"]["status"] is None
+    assert people["p3"]["age"] is None
+    assert "person.status: value not in enum x1" in result.output
+    assert "person.age: not a long x1" in result.output
+    assert "person.Status: not a field of this node, dropped x1" in result.output
+    assert "SECRET" not in result.output
+
+
+def test_tsv_text_in_number_column_is_reported(invoke, tmp_path):
+    """A cell that won't convert is reported by the checker, not a traceback."""
+    schema, data = _checker_dataset(
+        tmp_path, {"Person.tsv": "id\tage\textra\np1\t40\tx\np2\tforty\ty\n"}
+    )
+    out = str(tmp_path / "out.avro")
+    result = _from_linkml(invoke, schema, data, out, "--on-invalid", "null")
+    assert result.exit_code == 0, result.output
+    assert {r["id"]: r["object"]["age"] for r in _records(out)} == {
+        "p1": 40,
+        "p2": None,
+    }
+    assert "person.age: not a long x1" in result.output
+    assert "ignored columns (not fields of person): extra" in result.output
+
+
+def _export(invoke, avro, tmp_path):
+    out_dir = tmp_path / "tsvs"
+    result = invoke("to", "-i", avro, "tsv", str(out_dir))
+    assert result.exit_code == 0, result.output
+    return out_dir
+
+
+def test_tsv_export_keeps_rows_aligned_without_project_links(invoke, tmp_path):
+    """A node with no links gets a `projects` link no record has; rows stay aligned."""
+    schema, data = _checker_dataset(
+        tmp_path, {"study.json": json.dumps([{"id": "s1", "tag": "t"}])}
+    )
+    avro = str(tmp_path / "out.avro")
+    assert _from_linkml(invoke, schema, data, avro).exit_code == 0
+    with open(_export(invoke, avro, tmp_path) / "study.tsv") as f:
+        rows = list(csv.reader(f, delimiter="\t"))
+    assert "projects.id" in rows[0]
+    assert all(len(row) == len(rows[0]) for row in rows)
+    assert dict(zip(rows[0], rows[1]))["id"] == "s1"
+
+
+def test_tsv_export_writes_multivalued_links_as_a_list(invoke, tmp_path):
+    """Every relation is kept: several to one link become a JSON list."""
+    schema, data = _checker_dataset(
+        tmp_path,
+        {
+            "study.json": json.dumps([{"id": "s1"}, {"id": "s2"}]),
+            "person.json": json.dumps(
+                [{"id": "p1", "studies": ["s1", "s2"]}, {"id": "p2", "studies": ["s1"]}]
+            ),
+        },
+    )
+    avro = str(tmp_path / "out.avro")
+    assert _from_linkml(invoke, schema, data, avro).exit_code == 0
+    with open(_export(invoke, avro, tmp_path) / "person.tsv") as f:
+        rows = {r["id"]: r for r in csv.DictReader(f, delimiter="\t")}
+    assert json.loads(rows["p1"]["studies.id"]) == ["s1", "s2"]
+    assert rows["p2"]["studies.id"] == "s1"
+
+
+def test_convert_array_reads_python_lists():
+    """`pfb to tsv` writes lists as Python's repr; reading them back must work."""
+    from pfb.importers.tsv import _convert_array
+
+    assert _convert_array("['a', 'b']") == ["a", "b"]
+    assert _convert_array('["a", "b"]') == ["a", "b"]
+    assert _convert_array("['https://x.org/a,b']") == ["https://x.org/a,b"]
+    assert _convert_array("a, b") == ["a", "b"]

@@ -1,5 +1,6 @@
 from __future__ import absolute_import
 
+import ast
 import glob
 import json
 import os
@@ -130,6 +131,14 @@ def _convert_array(val):
         try:
             parsed = json.loads(val)
         except (json.JSONDecodeError, ValueError):
+            parsed = None
+        if isinstance(parsed, list):
+            return parsed
+        try:
+            # What `pfb to tsv` writes for a list: Python's repr, e.g.
+            # "['a', 'b']".  literal_eval only parses literals, never runs code.
+            parsed = ast.literal_eval(val)
+        except (ValueError, SyntaxError):
             parsed = None
         if isinstance(parsed, list):
             return parsed

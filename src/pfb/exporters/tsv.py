@@ -60,6 +60,24 @@ def _to_tsv(reader, dir_path, handlers_by_name):
         if node["name"] not in relations_by_node:
             relations_by_node[node["name"]] = {}
 
+        # A PFB relation records only its target (dst_id, dst_name), not the
+        # link it belongs to, so links from one node to the same target type
+        # cannot be told apart: all of their relations land in the first
+        # link's columns.  Say so rather than mislabel them silently.
+        links_by_dst = {}
+        for link in node["links"]:
+            links_by_dst.setdefault(link["dst"], []).append(link["name"])
+        for dst, names in links_by_dst.items():
+            if len(names) > 1:
+                click.secho(
+                    "Warning: {} links {} all point to {}; a PFB can't tell their "
+                    "relations apart, so all are written to {}.*".format(
+                        node["name"], ", ".join(names), dst, names[0]
+                    ),
+                    fg="yellow",
+                    err=True,
+                )
+
         for link in node["links"]:
             if link["dst"] not in relations_by_node[node["name"]]:
                 relations_by_node[node["name"]][link["dst"]] = {}
@@ -121,6 +139,10 @@ def _to_tsv(reader, dir_path, handlers_by_name):
 
         obj["id"] = record_id
 
+        # Collect every relation per column first: a record may have several
+        # relations to the same target type (a multivalued link), and writing
+        # each straight into the cell kept only the last one.
+        link_values = {}
         for r in row["relations"]:
             parent_node = r["dst_name"]
             parent_id = r["dst_id"]
@@ -128,16 +150,18 @@ def _to_tsv(reader, dir_path, handlers_by_name):
             if parent_node in PLURAL_PARENTS:
                 parent_node = PLURAL_PARENTS[parent_node]
 
-            if relations_by_node[name][parent_node]["id"]:
-                obj[relations_by_node[name][parent_node]["id"]] = r["dst_id"]
+            columns = relations_by_node[name][parent_node]
+            if columns["id"]:
+                link_values.setdefault(columns["id"], []).append(parent_id)
+            if columns["submitter_id"]:
+                link_values.setdefault(columns["submitter_id"], []).append(
+                    node_submitter_ids.get(parent_id, "null")
+                )
 
-            if relations_by_node[name][parent_node]["submitter_id"]:
-                if parent_id in node_submitter_ids:
-                    obj[
-                        relations_by_node[name][parent_node]["submitter_id"]
-                    ] = node_submitter_ids[parent_id]
-                else:
-                    obj[relations_by_node[name][parent_node]["submitter_id"]] = "null"
+        for column, values in link_values.items():
+            # One value is written as before; several as a JSON list, which
+            # the TSV importers parse back into a list.
+            obj[column] = values[0] if len(values) == 1 else json.dumps(values)
 
         if "sample" in node_submitter_ids:
             print(node_submitter_ids["sample"])
@@ -164,15 +188,8 @@ def _to_tsv(reader, dir_path, handlers_by_name):
                 project_ids.append([name, obj["project_id"]])
                 data_row.append(obj[field["name"]])
             else:
-                # adding logic for multi-sample records that contain either project.submitter_id or samplie.submitter_id
-                if (
-                    field["name"] == "samples.id"
-                    or field["name"] == "projects.id"
-                    or field["name"] == "samples.submitter_id"
-                    or field["name"] == "projects.submitter_id"
-                ):
-                    if field["name"] not in obj:
-                        continue
+                # Every header column gets a cell, even when the record lacks
+                # it: skipping one shifts all later cells into the wrong columns.
                 value = obj[field["name"]] if field["name"] in obj else None
                 data_row.append(value)
 
